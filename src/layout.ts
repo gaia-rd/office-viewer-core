@@ -88,9 +88,9 @@ export function flattenRuns(runs: Run[] | undefined): Run[] {
 //
 // Grid columns are tracked via col_span (a cell with col_span=3 advances
 // the column cursor by 3) — matches the renderer's own column accounting.
-import type { DocxIR } from "./types";
+import type { DocxParagraph } from "./types";
 
-export type TableCell = NonNullable<DocxIR["paragraphs"][number]["rows"]>[number][number];
+export type TableCell = NonNullable<DocxParagraph["rows"]>[number][number];
 
 export interface ResolvedCell {
   rowSpan: number; // 1 if no merge, >1 if this cell's region spans down.
@@ -98,7 +98,7 @@ export interface ResolvedCell {
 }
 
 export function resolveVerticalMerges(
-  rows: NonNullable<DocxIR["paragraphs"][number]["rows"]>,
+  rows: NonNullable<DocxParagraph["rows"]>,
 ): ResolvedCell[][] {
   const out: ResolvedCell[][] = rows.map((r) => r.map(() => ({ rowSpan: 1, skip: false })));
 
@@ -140,7 +140,8 @@ export function resolveVerticalMerges(
 }
 
 // Walk a PptxIR and return the set of image_rid keys actually referenced by
-// any slide background or shape (including nested grouped shapes). Used to
+// any slide background or shape (including nested grouped shapes, the
+// layout/master `inherited_shapes`, picture fills and SVG companions). Used to
 // prune `ir.images` post-parse — PPT files routinely ship unreferenced media
 // (slide masters, hidden layouts) that can easily double the IR's memory
 // footprint when each image is inlined as base64.
@@ -148,10 +149,13 @@ export function collectUsedPptxImageRids(ir: import("./types").PptxIR): Set<stri
   const used = new Set<string>();
   const walk = (shape: PptxShape) => {
     if (shape.image_rid) used.add(shape.image_rid);
+    if (shape.svg_image_rid) used.add(shape.svg_image_rid);
+    if (shape.fill?.image_rid) used.add(shape.fill.image_rid);
     if (shape.shapes) shape.shapes.forEach(walk);
   };
   for (const slide of ir.slides) {
     if (slide.background?.image_rid) used.add(slide.background.image_rid);
+    slide.inherited_shapes?.forEach(walk);
     slide.shapes.forEach(walk);
   }
   return used;
@@ -159,6 +163,8 @@ export function collectUsedPptxImageRids(ir: import("./types").PptxIR): Set<stri
 
 // Apply a scale factor to a shape's px coordinates. Returns a new object — does
 // not mutate. Useful for emitting CSS top/left/width/height OR RN style props.
+// `flipH` / `flipV` pass through unchanged (a uniform scale keeps the centre
+// the flip and rotation are about); draw them before `rotation`.
 export function scaleShape(shape: PptxShape, scale: number) {
   return {
     left: shape.x_px * scale,
@@ -166,6 +172,8 @@ export function scaleShape(shape: PptxShape, scale: number) {
     width: shape.width_px * scale,
     height: shape.height_px * scale,
     rotation: shape.rotation ?? 0,
+    flipH: shape.flipH === true,
+    flipV: shape.flipV === true,
   };
 }
 

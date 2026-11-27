@@ -254,6 +254,97 @@ export class StreamHttpError extends Error {
   }
 }
 
+// ── Shared requests ─────────────────────────────────────────────────────────
+
+/** The rejection a caller gets when its own AbortSignal fires. */
+export function abortError(): Error {
+  if (typeof DOMException === "function") {
+    try {
+      return new DOMException("The operation was aborted.", "AbortError");
+    } catch {
+      // Some runtimes ship DOMException without a constructor.
+    }
+  }
+  const e = new Error("The operation was aborted.");
+  e.name = "AbortError";
+  return e;
+}
+
+export function isAbortError(e: unknown): boolean {
+  return !!e && typeof e === "object" && (e as { name?: unknown }).name === "AbortError";
+}
+
+/**
+ * One request that several callers wait on. The request runs under its own
+ * AbortController, never under a caller's signal: one caller giving up must
+ * not cancel what the others still wait for. Each caller's abort rejects only
+ * that caller (with an AbortError); the request itself is aborted once every
+ * caller has given up. A caller without a signal never gives up.
+ */
+export class SharedRequest<T> {
+  readonly promise: Promise<T>;
+  private readonly controller = new AbortController();
+  private waiters = 0;
+  private done = false;
+
+  constructor(start: (signal: AbortSignal) => Promise<T>) {
+    // `new Promise` turns a synchronous throw from `start` into a rejection.
+    this.promise = new Promise<T>((resolve) => resolve(start(this.controller.signal)));
+    const settle = () => {
+      this.done = true;
+    };
+    // Abandoned requests reject with nobody listening: not an unhandled rejection.
+    this.promise.then(settle, settle);
+  }
+
+  /** True once every waiter gave up and the request was aborted: start a new one. */
+  get abandoned(): boolean {
+    return this.controller.signal.aborted;
+  }
+
+  get settled(): boolean {
+    return this.done;
+  }
+
+  join(signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) return Promise.reject(abortError());
+    if (!signal) {
+      this.waiters++;
+      return this.promise;
+    }
+    this.waiters++;
+    return new Promise<T>((resolve, reject) => {
+      let left = false;
+      const onAbort = () => {
+        if (left) return;
+        left = true;
+        reject(abortError());
+        this.leave();
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.promise.then(
+        (v) => {
+          if (left) return;
+          left = true;
+          signal.removeEventListener("abort", onAbort);
+          resolve(v);
+        },
+        (e) => {
+          if (left) return;
+          left = true;
+          signal.removeEventListener("abort", onAbort);
+          reject(e);
+        },
+      );
+    });
+  }
+
+  private leave(): void {
+    this.waiters--;
+    if (this.waiters <= 0 && !this.done) this.controller.abort();
+  }
+}
+
 export interface PptxSessionOptions {
   path: string;
   fetchJson: FetchJson;
@@ -273,7 +364,7 @@ export interface PptxSessionOptions {
 export class PptxSession {
   manifest: PptxManifest | null = null;
   readonly slides: LruCache<number, PptxStreamSlide>;
-  private inflight = new Map<number, Promise<PptxStreamSlide | undefined>>();
+  private inflight = new Map<number, SharedRequest<Map<number, PptxStreamSlide>>>();
   private readonly max: number;
 
   private readonly opts: PptxSessionOptions;
@@ -307,26 +398,36 @@ export class PptxSession {
   /**
    * IR for `slideIds`, in the order asked, from the cache where possible.
    * Missing ones are fetched in requests of at most 8; a slide already being
-   * fetched is awaited, not fetched twice.
+   * fetched is awaited, not fetched twice. `signal` covers this call only: a
+   * request another caller also waits on keeps going when this one aborts,
+   * and is cancelled only when every caller waiting on it has aborted.
    */
   async getSlides(slideIds: number[], signal?: AbortSignal): Promise<PptxStreamSlide[]> {
-    const missing = slideIds.filter((id) => !this.slides.has(id) && !this.inflight.has(id));
+    if (signal?.aborted) throw abortError();
+    const live = (id: number) => {
+      const r = this.inflight.get(id);
+      return r && !r.abandoned ? r : undefined;
+    };
+    const missing = [...new Set(slideIds)].filter((id) => !this.slides.has(id) && !live(id));
     for (let i = 0; i < missing.length; i += this.max) {
       const batch = missing.slice(i, i + this.max);
-      const p = this.fetchBatch(batch, signal, true);
-      for (const id of batch) {
-        const one = p.then((got) => got.get(id));
-        // A failed batch must not leave a rejected promise in the map.
-        one.catch(() => undefined).finally(() => this.inflight.delete(id));
-        this.inflight.set(id, one);
-      }
+      const req = new SharedRequest((s) => this.fetchBatch(batch, s, true));
+      for (const id of batch) this.inflight.set(id, req);
+      const clear = () => {
+        for (const id of batch) if (this.inflight.get(id) === req) this.inflight.delete(id);
+      };
+      req.promise.then(clear, clear);
     }
-    const out: PptxStreamSlide[] = [];
-    for (const id of slideIds) {
-      const hit = this.slides.get(id) ?? (await this.inflight.get(id));
-      if (hit) out.push(hit);
-    }
-    return out;
+    // Join every request before awaiting any, so this caller counts as a
+    // waiter on all of them for as long as it waits.
+    const pending = slideIds.map((id) => {
+      const hit = this.slides.get(id);
+      if (hit) return Promise.resolve(hit);
+      const req = live(id);
+      return req ? req.join(signal).then((got) => got.get(id) ?? this.slides.get(id)) : Promise.resolve(undefined);
+    });
+    const got = await Promise.all(pending);
+    return got.filter((s): s is PptxStreamSlide => !!s);
   }
 
   private async fetchBatch(

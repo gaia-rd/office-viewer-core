@@ -18,6 +18,9 @@ export interface Run {
   text: string;
   bold?: boolean;
   italic?: boolean;
+  // DOCX runs carry OOXML's `w:u` value ("single", "double", ...); PPTX runs
+  // carry a boolean (json_ir.ex `underline_on?/1`: "none" is false). Read it
+  // as a flag: see `PptxRun`.
   underline?: string | boolean | null;
   strike?: boolean;
   font?: string;
@@ -45,9 +48,15 @@ export interface DocxParaImage {
   width_px?: number;
   height_px?: number;
   // Already a `data:image/...;base64,...` URI when the backend resolved it,
-  // null when the image couldn't be loaded from the source archive.
+  // null when the image couldn't be loaded from the source archive. Absent
+  // in an `ir_version: 2` IR whose picture is served by URL instead.
   data_url?: string | null;
   alt?: string;
+  // `ir_version: 2`: the picture's content-addressed id and its URL on the
+  // media endpoint (`/api/office/media/{media_id}?t=...`). Fetch it with the
+  // user's credentials; never inlined as base64.
+  media_id?: string;
+  url?: string;
 }
 
 export interface DocxParagraph {
@@ -82,9 +91,13 @@ export interface DocxParagraph {
 }
 
 export interface DocxImage {
-  data_url: string;
+  // Absent in an `ir_version: 2` IR for a picture served by URL.
+  data_url?: string;
   width_px: number;
   height_px: number;
+  format?: string;
+  media_id?: string;
+  url?: string;
 }
 
 export interface DocxPageInfo {
@@ -117,9 +130,17 @@ export interface DocxIR {
   // top-level page + paragraphs.
   sections?: DocxSection[];
   default_font: { family: string; size_px: number };
-  paragraphs: DocxParagraph[];
+  // Flat copy of every section's paragraphs. Only in the original IR shape:
+  // a request with `ir=2` gets `ir_version: 2` and `sections` without it.
+  paragraphs?: DocxParagraph[];
   images: Record<string, DocxImage>;
+  // 2 when the server built the v2 shape (no flat `paragraphs`, pictures as
+  // media URLs). Absent from an older server or a request without `ir=2`.
+  ir_version?: 2;
 }
+
+/** The page setup of a docx section; the streaming wire type's name. */
+export type DocxPage = DocxPageInfo;
 
 // ── PPTX ────────────────────────────────────────────────────────────────────
 
@@ -129,6 +150,9 @@ export interface PptxFill {
   // Backend may emit alpha as 0..100 (0 = transparent, 100 = opaque).
   // Omitted entirely when fully opaque.
   alpha?: number;
+  // Picture fill (`<p:spPr><a:blipFill>`, `type: "image"`): the same
+  // composite "{slide_idx}.{rid}" key picture shapes use in `images`.
+  image_rid?: string;
 }
 
 export interface PptxShape {
@@ -138,7 +162,19 @@ export interface PptxShape {
   y_px: number;
   width_px: number;
   height_px: number;
+  // Clockwise degrees about the box centre, applied AFTER the flips.
   rotation?: number;
+  // OOXML `a:xfrm@flipH` / `@flipV`: mirror the box about its centre
+  // (flipH negates x, flipV negates y), then rotate. Pictures and shapes
+  // mirror; text does not mirror on flipH and turns 180 degrees on flipV.
+  // Always false for tables, charts and graphic frames.
+  flipH?: boolean;
+  flipV?: boolean;
+  // `<p:cNvPr hidden="1">`: present (true) only when hidden; do not draw.
+  hidden?: boolean;
+  name?: string | null;
+  // Picture alt text (`<p:cNvPr descr>`): label a picture that fails to load.
+  descr?: string | null;
   fill?: PptxFill;
   line?: { color?: string; width_px?: number };
   text_body?: {
@@ -165,7 +201,17 @@ export interface PptxShape {
     font_scale?: number;
   };
   image_rid?: string;
+  // SVG companion of a picture (`asvg:svgBlip`), a key into `images` like
+  // `image_rid`; prefer it and fall back to the raster.
+  svg_image_rid?: string;
+  // Group children, already composed into slide coordinates by the server
+  // (chOff/chExt and the group's rotation and flips applied): draw them flat.
   shapes?: PptxShape[];
+}
+
+/** A PPTX run: `underline` is always a boolean on this side. */
+export interface PptxRun extends Run {
+  underline?: boolean;
 }
 
 export interface PptxBackground {
@@ -182,6 +228,9 @@ export interface PptxSlide {
   type: string;
   background?: PptxBackground;
   shapes: PptxShape[];
+  // The layout's and master's own drawings (not placeholders), drawn UNDER
+  // `shapes`. Read-only: never part of what an editor saves.
+  inherited_shapes?: PptxShape[];
   notes?: string;
   title?: string;
   bullets?: string[];
